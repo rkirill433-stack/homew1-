@@ -1,43 +1,98 @@
-const express = require('express');
-const fs = require('fs');
+import express from 'express';
+import { randomUUID } from 'node:crypto';
+import { pool } from './src/db/pool.js';
+
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
-app.use(express.static(__dirname));
+app.use(express.static('.'));
 
-const DATA_FILE = 'todos.json';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function readTodos() {
-  if (!fs.existsSync(DATA_FILE)) return [];
-  const data = fs.readFileSync(DATA_FILE, 'utf-8');
-  return JSON.parse(data || '[]');
-}
-
-function writeTodos(todos) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(todos, null, 2));
-}
-
-app.get('/api/todos', (req, res) => {
-  res.json(readTodos());
+// GET /api/v1/tasks
+app.get('/api/v1/tasks', async (req, res, next) => {
+  try {
+    const result = await pool.query(`
+      SELECT id, title, completed, student_id AS "studentId"
+      FROM tasks
+      ORDER BY id
+    `);
+    res.status(200).json(result.rows);
+  } catch (e) { next(e); }
 });
 
-app.post('/api/todos', (req, res) => {
-  const todos = readTodos();
-  const newTodo = { id: Date.now(), text: req.body.text, completed: false };
-  todos.push(newTodo);
-  writeTodos(todos);
-  res.status(201).json(newTodo);
+// POST /api/v1/tasks
+app.post('/api/v1/tasks', async (req, res, next) => {
+  try {
+    const { title, completed, studentId } = req.body ?? {};
+    if (typeof title !== 'string' || title.trim() === '') {
+      return res.status(400).json({ error: 'title is required' });
+    }
+    if (typeof studentId !== 'string' || studentId.trim() === '') {
+      return res.status(400).json({ error: 'studentId is required' });
+    }
+    const result = await pool.query(
+      `INSERT INTO tasks (id, title, completed, student_id)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, title, completed, student_id AS "studentId"`,
+      [randomUUID(), title.trim(), Boolean(completed), studentId.trim()]
+    );
+    res.status(201).json(result.rows[0]);
+  } catch (e) { next(e); }
 });
 
-app.delete('/api/todos/:id', (req, res) => {
-  const id = parseInt(req.params.id);
-  let todos = readTodos();
-  todos = todos.filter(todo => todo.id !== id);
-  writeTodos(todos);
-  res.json({ message: "Задача удалена" });
+// PATCH /api/v1/tasks/:id
+app.patch('/api/v1/tasks/:id', async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_RE.test(id)) {
+      return res.status(400).json({ error: 'invalid id' });
+    }
+    const { completed } = req.body ?? {};
+    if (typeof completed !== 'boolean') {
+      return res.status(400).json({ error: 'completed must be boolean' });
+    }
+    const result = await pool.query(
+      `UPDATE tasks SET completed = $2
+       WHERE id = $1
+       RETURNING id, title, completed, student_id AS "studentId"`,
+      [id, completed]
+    );
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'not found' });
+    }
+    res.status(200).json(result.rows[0]);
+  } catch (e) { next(e); }
+});
+
+// DELETE /api/v1/tasks/:id
+app.delete('/api/v1/tasks/:id', async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_RE.test(id)) {
+      return res.status(400).json({ error: 'invalid id' });
+    }
+    const result = await pool.query(
+      `DELETE FROM tasks WHERE id = $1 RETURNING id`,
+      [id]
+    );
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'not found' });
+    }
+    res.status(204).end();
+  } catch (e) { next(e); }
+});
+
+// обработчик ошибок
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (err.code === '22P02') {
+    return res.status(400).json({ error: 'invalid input syntax' });
+  }
+  res.status(500).json({ error: 'internal error' });
 });
 
 app.listen(PORT, () => {
-  console.log(`Сервер с сохранением запущен на http://localhost:${PORT}`);
+  console.log(`API on http://localhost:${PORT}`);
 });
